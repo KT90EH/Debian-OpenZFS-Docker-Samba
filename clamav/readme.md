@@ -153,9 +153,6 @@ SCAN_PATH="/scan"
 QUARANTINE="/quarantine"
 LOG_FILE="/var/log/clam-scan.log"
 
-# Common options – exclude .zfs directories (important if snapdir=visible)
-CLAM_OPTS=(-r -i --exclude-dir='/\.zfs(/|$)')
-
 wait_for_db() {
   echo "Waiting for virus database..."
   for i in {1..60}; do
@@ -177,6 +174,40 @@ start_container() {
   wait_for_db
 }
 
+# Runs clamscan with a live percentage counter.
+# Usage: run_scan [extra clamscan args, e.g. --move=/quarantine]
+# Per-file "OK" lines are consumed by awk (progress only, not logged);
+# infected files, errors and the summary are printed and logged.
+run_scan() {
+  echo "Counting files for progress..."
+  local total tty=0
+  total=$(docker exec "$CONTAINER" find "$SCAN_PATH" -name .zfs -prune -o -type f -print 2>/dev/null | wc -l)
+  [ -t 2 ] && tty=1
+  echo "Found $total files to scan."
+
+  # Common options – exclude .zfs directories (important if snapdir=visible)
+  docker exec "$CONTAINER" clamscan -r --exclude-dir='/\.zfs(/|$)' "$@" "$SCAN_PATH" \
+  | awk -v total="$total" -v tty="$tty" '
+      /: Symbolic link$/ { next }
+      /: (OK|Empty file)$/ {
+        n++
+        if (tty && n % 50 == 0) {
+          p = (total > 0) ? n * 100 / total : 0
+          if (p > 100) p = 100
+          printf "\r[%d / %d files] %d%%", n, total, p > "/dev/stderr"
+          fflush("/dev/stderr")
+        }
+        next
+      }
+      {
+        if (tty) { printf "\r%-60s\r", "" > "/dev/stderr" }
+        print
+        fflush()
+      }
+    ' \
+  | tee -a "$LOG_FILE"
+}
+
 scan_only() {
   start_container
   # Image already runs freshclam on start – no need to call it again
@@ -184,7 +215,7 @@ scan_only() {
   echo "=== $(date -Is) mode=scan ===" | tee -a "$LOG_FILE"
   echo "Signature date: $(docker exec "$CONTAINER" sh -c "stat -c '%y' /var/lib/clamav/daily.c[vl]d" 2>/dev/null)" | tee -a "$LOG_FILE"
   echo "Scanning $SCAN_PATH (report only – no files will be moved)..."
-  docker exec "$CONTAINER" clamscan "${CLAM_OPTS[@]}" "$SCAN_PATH" | tee -a "$LOG_FILE"
+  run_scan
 }
 
 scan_and_move() {
@@ -194,7 +225,7 @@ scan_and_move() {
   echo "Signature date: $(docker exec "$CONTAINER" sh -c "stat -c '%y' /var/lib/clamav/daily.c[vl]d" 2>/dev/null)" | tee -a "$LOG_FILE"
   echo "Scanning $SCAN_PATH (infected files will be moved to $QUARANTINE)..."
   echo "Full container paths of any quarantined files are logged to $LOG_FILE"
-  docker exec "$CONTAINER" clamscan "${CLAM_OPTS[@]}" --move="$QUARANTINE" "$SCAN_PATH" | tee -a "$LOG_FILE"
+  run_scan --move="$QUARANTINE"
 }
 
 do_nothing() {
